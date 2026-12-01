@@ -11,6 +11,15 @@ import {
 
 const API_URL = import.meta.env.VITE_API_URL || "http://localhost:5000";
 
+const formatTimeRemaining = (seconds, isExpired = false) => {
+    if (seconds > 0) {
+        const m = Math.floor(seconds / 60).toString().padStart(2, "0");
+        const s = (seconds % 60).toString().padStart(2, "0");
+        return `${m}:${s}`;
+    }
+    return isExpired ? "00:00" : "10:00";
+};
+
 function App() {
     // ==================================================
     // Navigation & Global UI States
@@ -96,7 +105,19 @@ function App() {
     // ==================================================
     useEffect(() => {
         const expirySource = transfer?.expires_at || receiverTransfer?.expires_at;
-        if (!expirySource) return;
+        if (!expirySource) {
+            // Automatic fallback: if receiver has transfer_id but no expires_at, fetch status
+            if (receiverTransfer?.transfer_id && !receiverTransfer?.expires_at) {
+                axios.get(`${API_URL}/api/transfers/${receiverTransfer.transfer_id}/status`)
+                    .then(res => {
+                        if (res.data?.expires_at) {
+                            setReceiverTransfer(prev => prev ? { ...prev, expires_at: res.data.expires_at } : prev);
+                        }
+                    })
+                    .catch(() => {});
+            }
+            return;
+        }
 
         const updateCountdown = () => {
             const expiryTime = new Date(expirySource).getTime();
@@ -112,7 +133,7 @@ function App() {
         updateCountdown();
         const interval = setInterval(updateCountdown, 1000);
         return () => clearInterval(interval);
-    }, [transfer?.expires_at, receiverTransfer?.expires_at]);
+    }, [transfer?.expires_at, receiverTransfer?.expires_at, receiverTransfer?.transfer_id]);
 
     // ==================================================
     // Socket.IO Connection & Event Handlers
@@ -142,13 +163,23 @@ function App() {
         });
 
         // Event: Sender approved receiver -> Receiver can access files
-        socket.on("receiver-approved", () => {
+        socket.on("receiver-approved", (payload) => {
             console.log("✅ Receiver approved by sender!");
             setReceiverStatus("connected");
             setReceiverConnected(true);
             setPendingJoinRequest(false);
+            if (payload?.expires_at) {
+                setReceiverTransfer(prev => prev ? { ...prev, expires_at: payload.expires_at } : prev);
+            }
             if (role === "receiver") {
                 fetchReceiverFiles(transferId, token);
+            }
+        });
+
+        // Event: Room joined (captures expiry metadata immediately)
+        socket.on("joined-room", (payload) => {
+            if (payload?.expires_at) {
+                setReceiverTransfer(prev => prev ? { ...prev, expires_at: payload.expires_at } : prev);
             }
         });
 
@@ -381,6 +412,7 @@ function App() {
             setReceiverTransfer({
                 transfer_id: data.transfer_id,
                 receiver_token: data.receiver_token,
+                expires_at: data.expires_at,
                 is_e2ee: data.is_e2ee
             });
 
@@ -409,6 +441,9 @@ function App() {
                 headers: { "X-Receiver-Token": token }
             });
             setReceiverFiles(res.data.files || []);
+            if (res.data.expires_at) {
+                setReceiverTransfer(prev => prev ? { ...prev, expires_at: res.data.expires_at } : prev);
+            }
         } catch (err) {
             console.error("Failed to fetch receiver files:", err);
         }
@@ -839,8 +874,8 @@ function App() {
                                 </div>
 
                                 <div className="transfer-meta-badges">
-                                    <span className={`tag-badge countdown ${timeLeft < 120 ? "expiring" : ""}`}>
-                                        ⏱️ {Math.floor(timeLeft / 60).toString().padStart(2, "0")}:{(timeLeft % 60).toString().padStart(2, "0")}
+                                    <span className={`tag-badge countdown ${(timeLeft > 0 && timeLeft < 120) || transfer.expired ? "expiring" : ""}`}>
+                                        ⏱️ {formatTimeRemaining(timeLeft, transfer.expired)}
                                     </span>
                                     {transfer.is_e2ee && <span className="tag-badge e2ee">🔒 E2EE Active</span>}
                                     {transfer.is_password_protected && <span className="tag-badge password">🔑 Password Protected</span>}
@@ -1273,6 +1308,13 @@ function App() {
                             {receiverTransfer && receiverStatus === "pending_approval" && (
                                 <div className="waiting-approval-screen">
                                     <div className="pulse-spinner" />
+                                    {timeLeft > 0 && (
+                                        <div style={{ margin: "16px auto 8px" }}>
+                                            <span className={`tag-badge countdown ${(timeLeft > 0 && timeLeft < 120) || receiverStatus === "expired" ? "expiring" : ""}`}>
+                                                ⏱️ {formatTimeRemaining(timeLeft, receiverStatus === "expired")} remaining
+                                            </span>
+                                        </div>
+                                    )}
                                     <h3 style={{ fontSize: "20px", fontWeight: 700, marginBottom: "8px" }}>
                                         Awaiting Sender Approval...
                                     </h3>
@@ -1355,8 +1397,8 @@ function App() {
                                         </div>
 
                                         <div className="transfer-meta-badges">
-                                            <span className={`tag-badge countdown ${timeLeft < 120 ? "expiring" : ""}`}>
-                                                ⏱️ {Math.floor(timeLeft / 60).toString().padStart(2, "0")}:{(timeLeft % 60).toString().padStart(2, "0")}
+                                            <span className={`tag-badge countdown ${(timeLeft > 0 && timeLeft < 120) || receiverStatus === "expired" ? "expiring" : ""}`}>
+                                                ⏱️ {formatTimeRemaining(timeLeft, receiverStatus === "expired")}
                                             </span>
                                             {receiverTransfer.is_e2ee && <span className="tag-badge e2ee">🔒 E2EE Decryption Active</span>}
                                         </div>
@@ -1534,7 +1576,15 @@ function App() {
                                     <div>
                                         <h3 style={{ margin: 0, fontSize: "18px" }}>AI Summary: {activeSummary.filename}</h3>
                                         <span className="tag-badge" style={{ fontSize: "11px", marginTop: "4px", display: "inline-block" }}>
-                                            {activeSummary.provider === "openai" ? "🤖 OpenAI GPT-4" : activeSummary.provider === "e2ee-metadata" ? "🔒 Zero-Knowledge Metadata" : activeSummary.provider === "binary-metadata" ? "📊 Binary Asset Analysis" : "⚡ Smart AI Heuristic"}
+                                            {activeSummary.provider === "gemini"
+                                                ? "✨ Google Gemini AI"
+                                                : activeSummary.provider === "openai"
+                                                    ? "🤖 OpenAI GPT-4"
+                                                    : activeSummary.provider === "e2ee-metadata"
+                                                        ? "🔒 Zero-Knowledge Metadata"
+                                                        : activeSummary.provider === "binary-metadata"
+                                                            ? "📊 Binary Asset Analysis"
+                                                            : "⚡ Smart AI Heuristic"}
                                         </span>
                                     </div>
                                 </div>

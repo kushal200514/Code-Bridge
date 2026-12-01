@@ -212,14 +212,88 @@ class AIService {
             filename
         };
 
-        // If real provider is configured and available
-        if (this.provider === "openai" && this.openAiKey) {
+        const activeProvider = (process.env.AI_PROVIDER || this.provider || "mock").toLowerCase();
+        const geminiKey = process.env.GEMINI_API_KEY || this.geminiKey;
+        const openAiKey = process.env.OPENAI_API_KEY || this.openAiKey;
+        const wordCount = text.split(/\s+/).length;
+
+        // Use Google Gemini when configured (or when GEMINI_API_KEY is set and AI_PROVIDER is not explicitly 'mock'/'openai')
+        const shouldUseGemini = Boolean(geminiKey) && (activeProvider === "gemini" || !process.env.AI_PROVIDER);
+        if (shouldUseGemini) {
+            try {
+                const geminiModel = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+                const response = await fetch(
+                    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel)}:generateContent`,
+                    {
+                        method: "POST",
+                        headers: {
+                            "Content-Type": "application/json",
+                            "x-goog-api-key": geminiKey
+                        },
+                        body: JSON.stringify({
+                            systemInstruction: {
+                                parts: [{
+                                    text: "You are a concise, privacy-conscious document summarizer for CodeBridge. Return valid JSON with keys \"summary\" (a clear 2-3 sentence overview) and \"keyPoints\" (an array of 3 concise takeaway strings). Never repeat raw secrets or credentials verbatim."
+                                }]
+                            },
+                            contents: [{
+                                role: "user",
+                                parts: [{
+                                    text: `Summarize this file (${filename}):\n\n${safeSnippet}`
+                                }]
+                            }],
+                            generationConfig: {
+                                temperature: 0.3,
+                                maxOutputTokens: 350,
+                                responseMimeType: "application/json"
+                            }
+                        })
+                    }
+                );
+
+                if (response.ok) {
+                    const data = await response.json();
+                    const rawOutput = data.candidates?.[0]?.content?.parts?.[0]?.text || "";
+                    if (rawOutput.trim()) {
+                        let parsedSummary = rawOutput.trim();
+                        let parsedPoints = keySentences.slice(0, 3).map(s => s.trim());
+
+                        try {
+                            const json = JSON.parse(rawOutput);
+                            if (typeof json.summary === "string" && json.summary.trim()) {
+                                parsedSummary = json.summary.trim();
+                            }
+                            if (Array.isArray(json.keyPoints) && json.keyPoints.length > 0) {
+                                parsedPoints = json.keyPoints.slice(0, 5).map(p => String(p).trim()).filter(Boolean);
+                            }
+                        } catch {
+                            // If model returned plain text instead of JSON, keep rawOutput as summary
+                        }
+
+                        return {
+                            provider: "gemini",
+                            summary: parsedSummary,
+                            keyPoints: parsedPoints,
+                            wordCount,
+                            filename
+                        };
+                    }
+                } else {
+                    console.warn(`Gemini API returned status ${response.status}, using heuristic fallback.`);
+                }
+            } catch (err) {
+                console.warn("Gemini AI summarization failed, using heuristic fallback:", err.message);
+            }
+        }
+
+        // If OpenAI provider is configured and available
+        if (activeProvider === "openai" && openAiKey) {
             try {
                 const response = await fetch("https://api.openai.com/v1/chat/completions", {
                     method: "POST",
                     headers: {
                         "Content-Type": "application/json",
-                        "Authorization": `Bearer ${this.openAiKey}`
+                        "Authorization": `Bearer ${openAiKey}`
                     },
                     body: JSON.stringify({
                         model: "gpt-4o-mini",
@@ -237,6 +311,7 @@ class AIService {
                         provider: "openai",
                         summary: text,
                         keyPoints: keySentences,
+                        wordCount,
                         filename
                     };
                 }

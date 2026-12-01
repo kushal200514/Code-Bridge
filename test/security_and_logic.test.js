@@ -168,6 +168,74 @@ describe("6B. AI Document Summarization", () => {
         assert.strictEqual(summary.summary, "Empty document.");
         assert.deepStrictEqual(summary.keyPoints, []);
     });
+
+    test("uses Google Gemini when GEMINI_API_KEY is configured and sends key via header", async () => {
+        const prevProvider = process.env.AI_PROVIDER;
+        const prevGeminiKey = process.env.GEMINI_API_KEY;
+        const prevFetch = global.fetch;
+
+        let capturedUrl = "";
+        let capturedHeaders = {};
+
+        process.env.AI_PROVIDER = "gemini";
+        process.env.GEMINI_API_KEY = "test-gemini-placeholder";
+        global.fetch = async (url, options) => {
+            capturedUrl = url;
+            capturedHeaders = options.headers;
+            return {
+                ok: true,
+                json: async () => ({
+                    candidates: [{
+                        content: {
+                            parts: [{
+                                text: JSON.stringify({
+                                    summary: "Concise Gemini overview of the uploaded document.",
+                                    keyPoints: ["Point one", "Point two", "Point three"]
+                                })
+                            }]
+                        }
+                    }]
+                })
+            };
+        };
+
+        try {
+            const result = await aiService.summarizeText("CodeBridge uses ephemeral 10-minute transfers with strict sender approval.", "notes.txt");
+            assert.strictEqual(result.provider, "gemini");
+            assert.strictEqual(result.summary, "Concise Gemini overview of the uploaded document.");
+            assert.deepStrictEqual(result.keyPoints, ["Point one", "Point two", "Point three"]);
+            assert.strictEqual(capturedUrl.includes("test-gemini-placeholder"), false);
+            assert.strictEqual(capturedHeaders["x-goog-api-key"], "test-gemini-placeholder");
+        } finally {
+            global.fetch = prevFetch;
+            if (prevProvider === undefined) delete process.env.AI_PROVIDER;
+            else process.env.AI_PROVIDER = prevProvider;
+            if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+            else process.env.GEMINI_API_KEY = prevGeminiKey;
+        }
+    });
+
+    test("falls back to heuristic summarizer if Gemini request fails", async () => {
+        const prevProvider = process.env.AI_PROVIDER;
+        const prevGeminiKey = process.env.GEMINI_API_KEY;
+        const prevFetch = global.fetch;
+
+        process.env.AI_PROVIDER = "gemini";
+        process.env.GEMINI_API_KEY = "test-gemini-placeholder";
+        global.fetch = async () => ({ ok: false, status: 503 });
+
+        try {
+            const result = await aiService.summarizeText("CodeBridge enforces sender approval before downloading files. Transfers expire after ten minutes.", "fallback.txt");
+            assert.strictEqual(result.provider, "heuristic");
+            assert.ok(result.summary.includes("CodeBridge enforces sender approval"));
+        } finally {
+            global.fetch = prevFetch;
+            if (prevProvider === undefined) delete process.env.AI_PROVIDER;
+            else process.env.AI_PROVIDER = prevProvider;
+            if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+            else process.env.GEMINI_API_KEY = prevGeminiKey;
+        }
+    });
 });
 
 describe("7. End-to-End Encryption (AES-256-GCM) Threat Model Simulation", () => {

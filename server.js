@@ -430,6 +430,7 @@ app.post("/api/transfers/join", joinCodeLimiter, async (req, res) => {
             message: "Join request submitted. Awaiting sender approval.",
             transfer_id: transfer.transferId,
             receiver_token: rawReceiverToken,
+            expires_at: transfer.expiresAt,
             is_e2ee: transfer.isE2EE
         });
     } catch (error) {
@@ -462,12 +463,14 @@ app.post("/api/transfers/:transferId/approve", verifySender, async (req, res) =>
         // Emit real-time approval events
         io.to(transfer.transferId).emit("receiver-approved", {
             transfer_id: transfer.transferId,
+            expires_at: transfer.expiresAt,
             status: "connected"
         });
 
         // Also emit legacy event for backward compatibility
         io.to(transfer.transferId).emit("receiver-joined", {
             transfer_id: transfer.transferId,
+            expires_at: transfer.expiresAt,
             status: "connected"
         });
 
@@ -791,6 +794,7 @@ app.get("/api/transfers/:transferId/files", async (req, res) => {
         res.status(200).json({
             success: true,
             transfer_id: transferId,
+            expires_at: transfer.expiresAt,
             files: mappedFiles
         });
     } catch (error) {
@@ -1132,7 +1136,11 @@ io.on("connection", (socket) => {
 
             // Room join authorization
             socket.join(transferId);
-            socket.emit("joined-room", { transfer_id: transferId, status: transfer.status });
+            socket.emit("joined-room", {
+                transfer_id: transferId,
+                status: transfer.status,
+                expires_at: transfer.expiresAt
+            });
             console.log(`📡 Socket ${socket.id} joined room ${transferId} (status: ${transfer.status})`);
         } catch (err) {
             console.error("Socket join error:", err.message);
