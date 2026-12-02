@@ -80,13 +80,26 @@ const fileSchema = new mongoose.Schema({
     sensitivityReport: {
         checked: { type: Boolean, default: false },
         safe: { type: Boolean, default: true },
+        riskLevel: { type: String, default: "None" },
         findingCount: { type: Number, default: 0 },
         categoriesFound: [String]
     },
 
-    // Optional short document summary
+    // Optional short document summary & vulnerability report
     summary: {
         type: String,
+        default: null
+    },
+
+    summaryProvider: {
+        type: String,
+        default: null
+    },
+
+    keyPoints: [String],
+
+    securityReport: {
+        type: mongoose.Schema.Types.Mixed,
         default: null
     },
 

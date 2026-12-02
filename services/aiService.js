@@ -58,6 +58,45 @@ const SENSITIVE_PATTERNS = [
     }
 ];
 
+// Security vulnerability & unsafe code pattern definitions
+const VULNERABILITY_PATTERNS = [
+    {
+        type: "Code Injection / RCE Risk",
+        severity: "Critical",
+        regex: /\b(?:eval|execSync|execFile)\s*\(|new\s+Function\s*\(|child_process\.exec\s*\(|os\.system\s*\(|subprocess\.\w+\([^)\n]*shell\s*=\s*True/gi,
+        description: "Dynamic code or OS command execution detected — risk of Remote Code Execution (RCE)",
+        remediation: "Avoid eval() and shell command concatenation; use safe parameterized APIs."
+    },
+    {
+        type: "SQL Injection Risk",
+        severity: "Critical",
+        regex: /(?:SELECT|INSERT|UPDATE|DELETE)\s+.{0,80}(?:\+\s*(?:req\.|params|query|body|input|user)|\$\{)/gi,
+        description: "Unsanitized user input concatenated into SQL query",
+        remediation: "Use parameterized prepared statements or ORM bindings instead of string concatenation."
+    },
+    {
+        type: "Cross-Site Scripting (XSS) Risk",
+        severity: "High",
+        regex: /\b(?:innerHTML|outerHTML)\s*=|dangerouslySetInnerHTML|document\.write\s*\(/gi,
+        description: "Unescaped HTML/DOM injection sink detected",
+        remediation: "Use textContent or sanitize HTML before rendering."
+    },
+    {
+        type: "Disabled TLS / SSL Verification",
+        severity: "Critical",
+        regex: /NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['"]?0['"]?|rejectUnauthorized\s*:\s*false|verify\s*=\s*False/gi,
+        description: "Certificate validation disabled — vulnerable to Man-in-the-Middle (MitM) attacks",
+        remediation: "Keep TLS certificate verification enabled in all network clients."
+    },
+    {
+        type: "Weak / Deprecated Hashing",
+        severity: "Medium",
+        regex: /createHash\s*\(\s*['"](?:md5|sha1)['"]\s*\)|hashlib\.(?:md5|sha1)\s*\(/gi,
+        description: "Cryptographically broken MD5/SHA-1 hash algorithm usage",
+        remediation: "Upgrade to SHA-256 or bcrypt/Argon2 for password hashing."
+    }
+];
+
 // File signature magic bytes for robust classification
 const FILE_SIGNATURES = [
     { category: "Images", mime: "image/jpeg", magic: [0xFF, 0xD8, 0xFF] },
@@ -135,6 +174,47 @@ class AIService {
     }
 
     /**
+     * Shared regex pattern scanner for Privacy Guard and Vulnerability checks
+     */
+    runPatternScan(contentString, patternList, filename = "") {
+        if (!contentString || typeof contentString !== "string") {
+            return { findings: [], categoriesFound: [] };
+        }
+
+        const inspectSlice = contentString.slice(0, 500 * 1024);
+        const findings = [];
+        const categoriesFound = new Set();
+
+        for (const pattern of patternList) {
+            pattern.regex.lastIndex = 0;
+            let match;
+            let countForPattern = 0;
+
+            while ((match = pattern.regex.exec(inspectSlice)) !== null && countForPattern < 5) {
+                countForPattern++;
+                categoriesFound.add(pattern.type);
+
+                const beforeMatch = inspectSlice.substring(0, match.index);
+                const lineNumber = beforeMatch.split("\n").length;
+
+                findings.push({
+                    type: pattern.type,
+                    severity: pattern.severity,
+                    description: pattern.description,
+                    ...(pattern.remediation ? { remediation: pattern.remediation } : {}),
+                    line: lineNumber,
+                    redactedSample: match[0].length > 6
+                        ? `${match[0].slice(0, 2)}***${match[0].slice(-2)}`
+                        : "***",
+                    filename
+                });
+            }
+        }
+
+        return { findings, categoriesFound: Array.from(categoriesFound) };
+    }
+
+    /**
      * Privacy Guard scanner
      * Detects sensitive tokens, PII, keys without persisting raw secret values
      */
@@ -149,43 +229,57 @@ class AIService {
             };
         }
 
-        // Truncate inspection to 500KB to prevent CPU exhaustion
-        const inspectSlice = contentString.slice(0, 500 * 1024);
-        const findings = [];
-        const categoriesFound = new Set();
-
-        for (const pattern of SENSITIVE_PATTERNS) {
-            pattern.regex.lastIndex = 0;
-            let match;
-            let countForPattern = 0;
-
-            while ((match = pattern.regex.exec(inspectSlice)) !== null && countForPattern < 5) {
-                countForPattern++;
-                categoriesFound.add(pattern.type);
-
-                // Calculate line number safely
-                const beforeMatch = inspectSlice.substring(0, match.index);
-                const lineNumber = beforeMatch.split("\n").length;
-
-                findings.push({
-                    type: pattern.type,
-                    severity: pattern.severity,
-                    description: pattern.description,
-                    line: lineNumber,
-                    // Redact secret: show only first 2 and last 2 chars
-                    redactedSample: match[0].length > 6 
-                        ? `${match[0].slice(0, 2)}***${match[0].slice(-2)}` 
-                        : "***"
-                });
-            }
-        }
+        const { findings, categoriesFound } = this.runPatternScan(contentString, SENSITIVE_PATTERNS, filename);
 
         return {
             safe: findings.length === 0,
             checked: true,
             findingCount: findings.length,
             findings,
-            categoriesFound: Array.from(categoriesFound),
+            categoriesFound,
+            filename
+        };
+    }
+
+    /**
+     * Combined Security Vulnerability + Privacy Leak Scanner for AI Summarizer & Upload Guard
+     */
+    scanForSecurityAndPrivacy(contentString, filename = "") {
+        if (!contentString || typeof contentString !== "string") {
+            return {
+                safe: true,
+                checked: true,
+                riskLevel: "None",
+                findingCount: 0,
+                totalWarnings: 0,
+                vulnerabilityCount: 0,
+                secretLeakCount: 0,
+                findings: [],
+                categoriesFound: [],
+                filename
+            };
+        }
+
+        const vulnScan = this.runPatternScan(contentString, VULNERABILITY_PATTERNS, filename);
+        const privacyScan = this.runPatternScan(contentString, SENSITIVE_PATTERNS, filename);
+        const combinedFindings = [...vulnScan.findings, ...privacyScan.findings];
+        const categoriesFound = Array.from(new Set([...vulnScan.categoriesFound, ...privacyScan.categoriesFound]));
+
+        let riskLevel = "None";
+        if (combinedFindings.some(f => f.severity === "Critical")) riskLevel = "Critical";
+        else if (combinedFindings.some(f => f.severity === "High")) riskLevel = "High";
+        else if (combinedFindings.length > 0) riskLevel = "Medium";
+
+        return {
+            safe: combinedFindings.length === 0,
+            checked: true,
+            riskLevel,
+            findingCount: combinedFindings.length,
+            totalWarnings: combinedFindings.length,
+            vulnerabilityCount: vulnScan.findings.length,
+            secretLeakCount: privacyScan.findings.length,
+            findings: combinedFindings,
+            categoriesFound,
             filename
         };
     }
@@ -310,7 +404,7 @@ class AIService {
                     body: JSON.stringify({
                         systemInstruction: {
                             parts: [{
-                                text: "You are a concise, privacy-conscious document summarizer for CodeBridge. Return valid JSON with keys \"summary\" (a clear 2-3 sentence overview describing what the file contains) and \"keyPoints\" (an array of 3 concise takeaway strings). Never repeat raw secrets or credentials verbatim."
+                                text: "You are a concise, security-focused document summarizer for CodeBridge. Return valid JSON with keys \"summary\" (a clear 2-3 sentence overview describing what the file contains and warning clearly if any security vulnerabilities, unsafe code sinks, or exposed credentials are detected) and \"keyPoints\" (an array of 3 concise takeaway strings). Never repeat raw secrets or credentials verbatim."
                             }]
                         },
                         contents: [{
@@ -483,6 +577,7 @@ class AIService {
         }
 
         const safeSnippet = text.slice(0, 8000); // 8KB cap
+        const securityReport = this.scanForSecurityAndPrivacy(text, filename);
 
         // Local Heuristic / Extractive Fallback Summary
         const sentences = safeSnippet.split(/(?<=[.?!])\s+/).filter(s => s.trim().length > 20);
@@ -495,6 +590,7 @@ class AIService {
                 : safeSnippet.slice(0, 200) + "...",
             keyPoints: sentences.slice(0, 3).map(s => s.trim()),
             wordCount: text.split(/\s+/).length,
+            securityReport,
             filename
         };
 
@@ -503,12 +599,14 @@ class AIService {
         const wordCount = text.split(/\s+/).length;
 
         const geminiResult = await this.callGeminiSummarizer(
-            [{ text: `Summarize this file (${filename}):\n\n${safeSnippet}` }],
+            [{ text: `Summarize this file (${filename}) and highlight any security vulnerabilities or credential risks without repeating raw secrets:\n\n${safeSnippet}` }],
             filename,
             sentences.slice(0, 3).map(s => s.trim()),
             wordCount
         );
-        if (geminiResult) return geminiResult;
+        if (geminiResult) {
+            return { ...geminiResult, securityReport };
+        }
 
         // If OpenAI provider is configured and available
         if (activeProvider === "openai" && openAiKey) {
@@ -522,7 +620,7 @@ class AIService {
                     body: JSON.stringify({
                         model: "gpt-4o-mini",
                         messages: [
-                            { role: "system", content: "You are a concise file summarizer. Return a 2-3 sentence overview followed by 3 key bullet points." },
+                            { role: "system", content: "You are a concise security-conscious file summarizer. Return a 2-3 sentence overview warning about any vulnerabilities or exposed credentials followed by 3 key bullet points." },
                             { role: "user", content: `Summarize this document (${filename}):\n\n${safeSnippet}` }
                         ],
                         max_tokens: 250
@@ -536,6 +634,7 @@ class AIService {
                         summary: resultText,
                         keyPoints: keySentences,
                         wordCount,
+                        securityReport,
                         filename
                     };
                 }

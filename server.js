@@ -616,12 +616,12 @@ app.post(
                 // File classification using magic bytes & MIME
                 const classification = aiService.classifyFile(file.originalname, file.mimetype, buffer);
 
-                // Privacy Guard heuristic scan for text-based formats
-                let sensitivityReport = { checked: false, safe: true, findingCount: 0, categoriesFound: [] };
-                if (["Documents", "Code", "Spreadsheets"].includes(classification.category)) {
+                // Privacy Guard & Vulnerability heuristic scan for text-based formats
+                let sensitivityReport = { checked: false, safe: true, riskLevel: "None", findingCount: 0, categoriesFound: [] };
+                if (["Documents", "Code", "Spreadsheets"].includes(classification.category) && !aiService.isBinaryBuffer(buffer)) {
                     try {
                         const contentSlice = buffer.slice(0, 200 * 1024).toString("utf8");
-                        sensitivityReport = aiService.scanForPrivacyIssues(contentSlice, file.originalname);
+                        sensitivityReport = aiService.scanForSecurityAndPrivacy(contentSlice, file.originalname);
                     } catch (_) {}
                 }
 
@@ -1008,6 +1008,7 @@ app.post("/api/ai/summarize", async (req, res) => {
                     provider: file.summaryProvider || "cached",
                     summary: file.summary,
                     keyPoints: file.keyPoints || [],
+                    securityReport: file.securityReport || null,
                     filename: file.originalName,
                     category: file.category
                 }
@@ -1061,6 +1062,7 @@ app.post("/api/ai/summarize", async (req, res) => {
             file.summary = summaryResult.summary;
             file.summaryProvider = summaryResult.provider;
             file.keyPoints = summaryResult.keyPoints || [];
+            file.securityReport = summaryResult.securityReport || null;
             try { await file.save(); } catch (_) {}
         }
 

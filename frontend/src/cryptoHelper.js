@@ -138,7 +138,12 @@ export function scanTextLocally(text, filename = "") {
         { type: "Email Address", regex: /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, severity: "Medium" },
         { type: "Phone Number", regex: /(?:\+?\d{1,3}[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}/g, severity: "Medium" },
         { type: "US SSN", regex: /\b\d{3}-\d{2}-\d{4}\b/g, severity: "Critical" },
-        { type: "Credit Card", regex: /\b(?:4[0-9]{12}(?:[0-9]{3})?|5[1-5][0-9]{14}|3[47][0-9]{13})\b/g, severity: "Critical" }
+        { type: "Credit Card", regex: /\b(?:4[0-9]{12}(?:[0-9]{3})?|5[1-5][0-9]{14}|3[47][0-9]{13})\b/g, severity: "Critical" },
+        { type: "Code Injection / RCE Risk", regex: /\b(?:eval|execSync|execFile)\s*\(|new\s+Function\s*\(|child_process\.exec\s*\(|os\.system\s*\(|subprocess\.\w+\([^)\n]*shell\s*=\s*True/gi, severity: "Critical" },
+        { type: "SQL Injection Risk", regex: /(?:SELECT|INSERT|UPDATE|DELETE)\s+.{0,80}(?:\+\s*(?:req\.|params|query|body|input|user)|\$\{)/gi, severity: "Critical" },
+        { type: "Cross-Site Scripting (XSS) Risk", regex: /\b(?:innerHTML|outerHTML)\s*=|dangerouslySetInnerHTML|document\.write\s*\(/gi, severity: "High" },
+        { type: "Disabled TLS Verification", regex: /NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['"]?0['"]?|rejectUnauthorized\s*:\s*false|verify\s*=\s*False/gi, severity: "Critical" },
+        { type: "Weak Cryptography (MD5/SHA-1)", regex: /createHash\s*\(\s*['"](?:md5|sha1)['"]\s*\)|hashlib\.(?:md5|sha1)\s*\(/gi, severity: "Medium" }
     ];
 
     const findings = [];

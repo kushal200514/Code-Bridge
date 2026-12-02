@@ -1191,6 +1191,11 @@ function App() {
                                                         <span>{(file.size / 1024).toFixed(1)} KB</span>
                                                         <span className="tag-badge" style={{ background: "rgba(255,255,255,0.05)", fontSize: "11px" }}>{file.category}</span>
                                                         {file.is_encrypted && <span className="tag-badge e2ee" style={{ fontSize: "11px" }}>E2EE</span>}
+                                                        {file.privacy_check && !file.privacy_check.safe && (
+                                                            <span style={{ color: "var(--danger)", fontSize: "11px", fontWeight: 600 }}>
+                                                                ⚠️ {file.privacy_check.riskLevel || "Security"} Risk ({file.privacy_check.findingCount})
+                                                            </span>
+                                                        )}
                                                     </div>
                                                 </div>
                                             </div>
@@ -1516,6 +1521,11 @@ function App() {
                                                                     <span>{(file.size / 1024).toFixed(1)} KB</span>
                                                                     <span className="tag-badge" style={{ background: "rgba(255,255,255,0.05)", fontSize: "11px" }}>{file.category}</span>
                                                                     {file.is_encrypted && <span className="tag-badge e2ee" style={{ fontSize: "11px" }}>Encrypted</span>}
+                                                                    {file.privacy_report && !file.privacy_report.safe && (
+                                                                        <span style={{ color: "var(--danger)", fontSize: "11px", fontWeight: 600 }}>
+                                                                            ⚠️ {file.privacy_report.riskLevel || "Security"} Warning ({file.privacy_report.findingCount})
+                                                                        </span>
+                                                                    )}
                                                                 </div>
                                                             </div>
                                                         </div>
@@ -1665,6 +1675,59 @@ function App() {
                             <div style={{ background: "var(--bg-input)", border: "1px solid var(--border-subtle)", padding: "16px", borderRadius: "10px", fontSize: "14px", lineHeight: 1.6, marginBottom: "16px", color: "var(--text-primary)" }}>
                                 {activeSummary.summary}
                             </div>
+
+                            {/* AI Security & Vulnerability Prevention Banner */}
+                            {activeSummary.securityReport && !activeSummary.securityReport.safe && (
+                                <div style={{
+                                    background: "rgba(239, 68, 68, 0.1)",
+                                    border: "1px solid rgba(239, 68, 68, 0.45)",
+                                    borderRadius: "10px",
+                                    padding: "14px 16px",
+                                    marginBottom: "16px"
+                                }}>
+                                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "8px" }}>
+                                        <strong style={{ color: "var(--danger)", fontSize: "14px" }}>
+                                            🚨 Vulnerability & Security Warning ({activeSummary.securityReport.riskLevel} Risk)
+                                        </strong>
+                                        <span style={{ fontSize: "11px", color: "var(--warning)", fontWeight: 600 }}>
+                                            {activeSummary.securityReport.totalWarnings} issue(s) detected
+                                        </span>
+                                    </div>
+                                    <p style={{ fontSize: "12px", color: "var(--text-secondary)", marginBottom: "10px" }}>
+                                        CodeBridge AI detected potentially dangerous patterns or exposed credentials in this file.
+                                        Inspect carefully before executing or sharing:
+                                    </p>
+                                    <div style={{ display: "flex", flexDirection: "column", gap: "8px", maxHeight: "180px", overflowY: "auto" }}>
+                                        {activeSummary.securityReport.findings?.map((f, idx) => (
+                                            <div key={idx} className={`finding-item ${f.severity.toLowerCase()}`} style={{ margin: 0, padding: "8px 10px" }}>
+                                                <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 600, fontSize: "12px" }}>
+                                                    <span>{f.type}</span>
+                                                    <span style={{ color: f.severity === "Critical" ? "var(--danger)" : "var(--warning)" }}>
+                                                        {f.severity} • Line {f.line}
+                                                    </span>
+                                                </div>
+                                                <div style={{ fontSize: "11px", color: "var(--text-muted)", marginTop: "3px" }}>
+                                                    {f.description} {f.remediation ? `— Fix: ${f.remediation}` : ""}
+                                                </div>
+                                            </div>
+                                        ))}
+                                    </div>
+                                </div>
+                            )}
+
+                            {activeSummary.securityReport && activeSummary.securityReport.safe && (
+                                <div style={{
+                                    background: "var(--success-bg)",
+                                    border: "1px solid rgba(16, 185, 129, 0.3)",
+                                    borderRadius: "8px",
+                                    padding: "8px 12px",
+                                    fontSize: "12px",
+                                    color: "var(--success)",
+                                    marginBottom: "16px"
+                                }}>
+                                    ✓ AI Security Check: No known vulnerabilities or secret leaks detected.
+                                </div>
+                            )}
                             {activeSummary.keyPoints && activeSummary.keyPoints.length > 0 && (
                                 <div style={{ marginBottom: "20px" }}>
                                     <h4 style={{ fontSize: "13px", color: "var(--accent-cyan)", marginBottom: "8px" }}>Key Takeaways</h4>

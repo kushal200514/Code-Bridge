@@ -335,6 +335,31 @@ describe("6B. AI Document Summarization", () => {
             else process.env.GEMINI_API_KEY = prevGeminiKey;
         }
     });
+
+    test("attaches vulnerability and secret securityReport warnings in AI summary", async () => {
+        const vulnerableCode = `
+            const out = eval(req.query.cmd);
+            const sql = "SELECT * FROM users WHERE id = " + req.params.id;
+            el.innerHTML = userInput;
+            process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+        `;
+        const result = await aiService.summarizeText(vulnerableCode, "unsafe.js");
+        assert.ok(result.securityReport);
+        assert.strictEqual(result.securityReport.safe, false);
+        assert.strictEqual(result.securityReport.riskLevel, "Critical");
+        assert.ok(result.securityReport.categoriesFound.includes("Code Injection / RCE Risk"));
+        assert.ok(result.securityReport.categoriesFound.includes("SQL Injection Risk"));
+        assert.ok(result.securityReport.categoriesFound.includes("Cross-Site Scripting (XSS) Risk"));
+        assert.ok(result.securityReport.categoriesFound.includes("Disabled TLS / SSL Verification"));
+    });
+
+    test("marks clean documents as safe in securityReport", async () => {
+        const cleanDoc = "CodeBridge uses ephemeral 10-minute transfers and sender approval to protect shared files.";
+        const result = await aiService.summarizeText(cleanDoc, "clean.txt");
+        assert.ok(result.securityReport);
+        assert.strictEqual(result.securityReport.safe, true);
+        assert.strictEqual(result.securityReport.riskLevel, "None");
+    });
 });
 
 describe("7. End-to-End Encryption (AES-256-GCM) Threat Model Simulation", () => {
