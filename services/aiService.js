@@ -4,6 +4,8 @@
  * consent-based AI summarization, smart search, and FAQ assistant.
  */
 
+const zlib = require("zlib");
+
 // Common regex patterns for heuristic privacy scanning
 const SENSITIVE_PATTERNS = [
     {
@@ -189,11 +191,295 @@ class AIService {
     }
 
     /**
+     * Detect whether a Buffer is binary or a structured binary container (PDF, ZIP, media)
+     */
+    isBinaryBuffer(buffer) {
+        if (!buffer || buffer.length === 0) return false;
+        const head = buffer.slice(0, 8).toString("latin1");
+        if (head.startsWith("%PDF-") || head.startsWith("PK\x03\x04") || head.startsWith("\x89PNG") || head.startsWith("\xFF\xD8\xFF")) {
+            return true;
+        }
+        const sample = buffer.slice(0, 8192);
+        let suspiciousBytes = 0;
+        for (let i = 0; i < sample.length; i++) {
+            const b = sample[i];
+            if (b === 0) return true;
+            if (b < 32 && b !== 9 && b !== 10 && b !== 13) {
+                suspiciousBytes++;
+            }
+        }
+        return suspiciousBytes / sample.length > 0.05;
+    }
+
+    /**
+     * Detect whether decoded string actually contains raw PDF/binary container syntax
+     */
+    isBinaryOrContainerText(text) {
+        if (!text || typeof text !== "string") return false;
+        const trimmed = text.trimStart();
+        if (trimmed.startsWith("%PDF-") || trimmed.startsWith("PK\x03\x04")) {
+            return true;
+        }
+        const sample = text.slice(0, 4096);
+        let badChars = 0;
+        for (let i = 0; i < sample.length; i++) {
+            const code = sample.charCodeAt(i);
+            if (code === 0 || code === 0xFFFD || (code < 32 && code !== 9 && code !== 10 && code !== 13)) {
+                badChars++;
+            }
+        }
+        return badChars / sample.length > 0.03;
+    }
+
+    /**
+     * Best-effort pure-Node text extractor for text-based PDFs (uncompressed or FlateDecode)
+     */
+    extractReadablePdfText(buffer) {
+        if (!buffer || buffer.length === 0) return "";
+        const latin = buffer.toString("latin1");
+        const collected = [];
+
+        const extractOperators = (content) => {
+            const tjMatches = content.match(/\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj/g) || [];
+            for (const m of tjMatches) {
+                const inner = m.replace(/\)\s*Tj$/, "").slice(1)
+                    .replace(/\\n/g, " ")
+                    .replace(/\\r/g, " ")
+                    .replace(/\\([()\\])/g, "$1");
+                if (/[a-zA-Z0-9]{2,}/.test(inner)) collected.push(inner);
+            }
+
+            const tjArrayMatches = content.match(/\[(.*?)\]\s*TJ/gs) || [];
+            for (const arr of tjArrayMatches) {
+                const parts = arr.match(/\(([^()\\]*(?:\\.[^()\\]*)*)\)/g) || [];
+                const joined = parts.map(p => p.slice(1, -1).replace(/\\([()\\])/g, "$1")).join("");
+                if (/[a-zA-Z0-9]{2,}/.test(joined)) collected.push(joined);
+            }
+        };
+
+        // Try decompressing FlateDecode streams inside PDF
+        const streamRegex = /<<([^>]*?)>>\s*stream\r?\n([\s\S]*?)\r?\nendstream/g;
+        let match;
+        let streamCount = 0;
+        while ((match = streamRegex.exec(latin)) !== null && streamCount < 40) {
+            streamCount++;
+            const dict = match[1];
+            // Skip embedded raster image XObjects
+            if (/\/Subtype\s*\/Image/.test(dict)) continue;
+            const rawStream = Buffer.from(match[2], "latin1");
+            if (/\/FlateDecode/.test(dict)) {
+                try {
+                    const inflated = zlib.inflateSync(rawStream).toString("latin1");
+                    extractOperators(inflated);
+                } catch {
+                    // Ignore malformed or partial streams
+                }
+            } else {
+                extractOperators(match[2]);
+            }
+        }
+
+        // Also check uncompressed PDF content outside streams
+        if (collected.length === 0) {
+            extractOperators(latin);
+        }
+
+        return collected.join(" ").replace(/\s+/g, " ").trim();
+    }
+
+    /**
+     * Shared Google Gemini generateContent helper
+     */
+    async callGeminiSummarizer(parts, filename, fallbackKeyPoints = [], wordCount = null) {
+        const activeProvider = (process.env.AI_PROVIDER || this.provider || "mock").toLowerCase();
+        const geminiKey = process.env.GEMINI_API_KEY || this.geminiKey;
+        const shouldUseGemini = Boolean(geminiKey) && (activeProvider === "gemini" || !process.env.AI_PROVIDER);
+
+        if (!shouldUseGemini) return null;
+
+        try {
+            const geminiModel = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+            const response = await fetch(
+                `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel)}:generateContent`,
+                {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json",
+                        "x-goog-api-key": geminiKey
+                    },
+                    body: JSON.stringify({
+                        systemInstruction: {
+                            parts: [{
+                                text: "You are a concise, privacy-conscious document summarizer for CodeBridge. Return valid JSON with keys \"summary\" (a clear 2-3 sentence overview describing what the file contains) and \"keyPoints\" (an array of 3 concise takeaway strings). Never repeat raw secrets or credentials verbatim."
+                            }]
+                        },
+                        contents: [{
+                            role: "user",
+                            parts
+                        }],
+                        generationConfig: {
+                            temperature: 0.3,
+                            maxOutputTokens: 400,
+                            responseMimeType: "application/json"
+                        }
+                    })
+                }
+            );
+
+            if (!response.ok) {
+                console.warn(`Gemini API returned status ${response.status}, using heuristic fallback.`);
+                return null;
+            }
+
+            const data = await response.json();
+            const rawOutput = data.candidates?.[0]?.content?.parts?.[0]?.text || "";
+            if (!rawOutput.trim()) return null;
+
+            let parsedSummary = rawOutput.trim();
+            let parsedPoints = fallbackKeyPoints;
+
+            try {
+                const json = JSON.parse(rawOutput);
+                if (typeof json.summary === "string" && json.summary.trim()) {
+                    parsedSummary = json.summary.trim();
+                }
+                if (Array.isArray(json.keyPoints) && json.keyPoints.length > 0) {
+                    parsedPoints = json.keyPoints.slice(0, 5).map(p => String(p).trim()).filter(Boolean);
+                }
+            } catch {
+                // Keep plain-text response if JSON parsing fails
+            }
+
+            return {
+                provider: "gemini",
+                summary: parsedSummary,
+                keyPoints: parsedPoints,
+                ...(wordCount !== null ? { wordCount } : {}),
+                filename
+            };
+        } catch (err) {
+            console.warn("Gemini AI summarization failed, using heuristic fallback:", err.message);
+            return null;
+        }
+    }
+
+    /**
+     * Build clean structured metadata summary when file is binary or non-extractable
+     */
+    buildBinaryMetadataSummary({ filename, mimeType = "application/octet-stream", category = "Documents", size = 0, sha256Hash = null, isPdf = false, hasGeminiConfigured = false }) {
+        const kb = (size / 1024).toFixed(1);
+        const pageHint = isPdf
+            ? "This PDF contains rasterized/scanned pages or compressed binary streams with no selectable plaintext."
+            : `${filename} is a verified ${category} binary file (${kb} KB).`;
+
+        const summary = isPdf
+            ? `${filename} (${kb} KB) is a binary/image-based PDF document. ${hasGeminiConfigured ? "AI content analysis was unavailable for this payload; metadata is shown below." : "Connect a Gemini API key (AI_PROVIDER=gemini) to read and summarize visual/scanned PDF pages automatically."}`
+            : pageHint;
+
+        const keyPoints = [
+            `File Format: ${mimeType || (isPdf ? "application/pdf" : "application/octet-stream")}`,
+            `Category: ${category}`,
+            `Size: ${kb} KB`
+        ];
+        if (sha256Hash) {
+            keyPoints.push(`SHA-256 Integrity: ${sha256Hash.slice(0, 16)}...`);
+        }
+
+        return {
+            provider: isPdf ? "pdf-metadata" : "binary-metadata",
+            summary,
+            keyPoints,
+            filename,
+            category
+        };
+    }
+
+    /**
+     * Buffer-aware Summarization (supports PDFs, Images, and Text files)
+     */
+    async summarizeBuffer(buffer, meta = {}) {
+        const { filename = "file", mimeType = "", category = "Other", size = buffer?.length || 0, sha256Hash = null } = meta;
+        if (!buffer || buffer.length === 0) {
+            return { summary: "Empty file.", keyPoints: [], filename, category };
+        }
+
+        const head = buffer.slice(0, 8).toString("latin1");
+        const isPdf = head.startsWith("%PDF-") || mimeType === "application/pdf" || /\.pdf$/i.test(filename);
+        const isSupportedImage = ["image/png", "image/jpeg", "image/webp", "image/gif"].includes(mimeType);
+
+        const activeProvider = (process.env.AI_PROVIDER || this.provider || "mock").toLowerCase();
+        const geminiKey = process.env.GEMINI_API_KEY || this.geminiKey;
+        const hasGeminiConfigured = Boolean(geminiKey) && (activeProvider === "gemini" || !process.env.AI_PROVIDER);
+
+        // 1. If PDF or Image and Gemini is configured (within 8MB inline payload cap), let Gemini analyze directly!
+        if ((isPdf || isSupportedImage) && hasGeminiConfigured && buffer.length <= 8 * 1024 * 1024) {
+            const inlineMime = isPdf ? "application/pdf" : mimeType;
+            const geminiResult = await this.callGeminiSummarizer(
+                [
+                    { text: `Analyze and summarize this ${isPdf ? "PDF document" : "image"} (${filename}):` },
+                    { inlineData: { mimeType: inlineMime, data: buffer.toString("base64") } }
+                ],
+                filename,
+                [`Format: ${inlineMime}`, `Size: ${(size / 1024).toFixed(1)} KB`]
+            );
+            if (geminiResult) return geminiResult;
+        }
+
+        // 2. For PDFs without Gemini (or if Gemini failed), extract text operators if selectable text exists
+        if (isPdf) {
+            const extractedText = this.extractReadablePdfText(buffer);
+            if (extractedText.length >= 30) {
+                return await this.summarizeText(extractedText, filename);
+            }
+            return this.buildBinaryMetadataSummary({
+                filename,
+                mimeType: mimeType || "application/pdf",
+                category: "Documents",
+                size,
+                sha256Hash,
+                isPdf: true,
+                hasGeminiConfigured
+            });
+        }
+
+        // 3. For non-PDF binary files (images, archives, executables, etc.)
+        if (this.isBinaryBuffer(buffer)) {
+            return this.buildBinaryMetadataSummary({
+                filename,
+                mimeType,
+                category,
+                size,
+                sha256Hash,
+                isPdf: false,
+                hasGeminiConfigured
+            });
+        }
+
+        // 4. Plaintext / Code / Markdown / JSON / CSV
+        return await this.summarizeText(buffer.toString("utf8"), filename);
+    }
+
+    /**
      * Document Summarization (consent-based)
      */
     async summarizeText(text, filename = "") {
         if (!text || text.trim().length === 0) {
             return { summary: "Empty document.", keyPoints: [] };
+        }
+
+        // Guard against raw PDF/binary bytes accidentally routed as text
+        if (this.isBinaryOrContainerText(text)) {
+            const isPdf = text.trimStart().startsWith("%PDF-") || /\.pdf$/i.test(filename);
+            const activeProvider = (process.env.AI_PROVIDER || this.provider || "mock").toLowerCase();
+            const geminiKey = process.env.GEMINI_API_KEY || this.geminiKey;
+            return this.buildBinaryMetadataSummary({
+                filename: filename || "document",
+                mimeType: isPdf ? "application/pdf" : "application/octet-stream",
+                category: isPdf ? "Documents" : "Other",
+                size: Buffer.byteLength(text, "utf8"),
+                isPdf,
+                hasGeminiConfigured: Boolean(geminiKey) && (activeProvider === "gemini" || !process.env.AI_PROVIDER)
+            });
         }
 
         const safeSnippet = text.slice(0, 8000); // 8KB cap
@@ -213,78 +499,16 @@ class AIService {
         };
 
         const activeProvider = (process.env.AI_PROVIDER || this.provider || "mock").toLowerCase();
-        const geminiKey = process.env.GEMINI_API_KEY || this.geminiKey;
         const openAiKey = process.env.OPENAI_API_KEY || this.openAiKey;
         const wordCount = text.split(/\s+/).length;
 
-        // Use Google Gemini when configured (or when GEMINI_API_KEY is set and AI_PROVIDER is not explicitly 'mock'/'openai')
-        const shouldUseGemini = Boolean(geminiKey) && (activeProvider === "gemini" || !process.env.AI_PROVIDER);
-        if (shouldUseGemini) {
-            try {
-                const geminiModel = process.env.GEMINI_MODEL || "gemini-2.5-flash";
-                const response = await fetch(
-                    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel)}:generateContent`,
-                    {
-                        method: "POST",
-                        headers: {
-                            "Content-Type": "application/json",
-                            "x-goog-api-key": geminiKey
-                        },
-                        body: JSON.stringify({
-                            systemInstruction: {
-                                parts: [{
-                                    text: "You are a concise, privacy-conscious document summarizer for CodeBridge. Return valid JSON with keys \"summary\" (a clear 2-3 sentence overview) and \"keyPoints\" (an array of 3 concise takeaway strings). Never repeat raw secrets or credentials verbatim."
-                                }]
-                            },
-                            contents: [{
-                                role: "user",
-                                parts: [{
-                                    text: `Summarize this file (${filename}):\n\n${safeSnippet}`
-                                }]
-                            }],
-                            generationConfig: {
-                                temperature: 0.3,
-                                maxOutputTokens: 350,
-                                responseMimeType: "application/json"
-                            }
-                        })
-                    }
-                );
-
-                if (response.ok) {
-                    const data = await response.json();
-                    const rawOutput = data.candidates?.[0]?.content?.parts?.[0]?.text || "";
-                    if (rawOutput.trim()) {
-                        let parsedSummary = rawOutput.trim();
-                        let parsedPoints = keySentences.slice(0, 3).map(s => s.trim());
-
-                        try {
-                            const json = JSON.parse(rawOutput);
-                            if (typeof json.summary === "string" && json.summary.trim()) {
-                                parsedSummary = json.summary.trim();
-                            }
-                            if (Array.isArray(json.keyPoints) && json.keyPoints.length > 0) {
-                                parsedPoints = json.keyPoints.slice(0, 5).map(p => String(p).trim()).filter(Boolean);
-                            }
-                        } catch {
-                            // If model returned plain text instead of JSON, keep rawOutput as summary
-                        }
-
-                        return {
-                            provider: "gemini",
-                            summary: parsedSummary,
-                            keyPoints: parsedPoints,
-                            wordCount,
-                            filename
-                        };
-                    }
-                } else {
-                    console.warn(`Gemini API returned status ${response.status}, using heuristic fallback.`);
-                }
-            } catch (err) {
-                console.warn("Gemini AI summarization failed, using heuristic fallback:", err.message);
-            }
-        }
+        const geminiResult = await this.callGeminiSummarizer(
+            [{ text: `Summarize this file (${filename}):\n\n${safeSnippet}` }],
+            filename,
+            sentences.slice(0, 3).map(s => s.trim()),
+            wordCount
+        );
+        if (geminiResult) return geminiResult;
 
         // If OpenAI provider is configured and available
         if (activeProvider === "openai" && openAiKey) {
@@ -306,10 +530,10 @@ class AIService {
                 });
                 if (response.ok) {
                     const data = await response.json();
-                    const text = data.choices?.[0]?.message?.content || "";
+                    const resultText = data.choices?.[0]?.message?.content || "";
                     return {
                         provider: "openai",
-                        summary: text,
+                        summary: resultText,
                         keyPoints: keySentences,
                         wordCount,
                         filename

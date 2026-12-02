@@ -236,6 +236,105 @@ describe("6B. AI Document Summarization", () => {
             else process.env.GEMINI_API_KEY = prevGeminiKey;
         }
     });
+
+    test("never outputs raw %PDF- binary syntax when summarizing PDF container bytes", async () => {
+        const prevProvider = process.env.AI_PROVIDER;
+        const prevGeminiKey = process.env.GEMINI_API_KEY;
+        process.env.AI_PROVIDER = "mock";
+        delete process.env.GEMINI_API_KEY;
+
+        try {
+            const rawPdfSample = "%PDF-1.4\n1 0 obj\n<</Producer(Skia/PDF m136)>>\nendobj\n4 0 obj\n<</Subtype/Image/Filter/FlateDecode>>stream\nx\x9c\x01\x02";
+            const textResult = await aiService.summarizeText(rawPdfSample, "print.pdf");
+            assert.strictEqual(textResult.provider, "pdf-metadata");
+            assert.strictEqual(textResult.summary.includes("%PDF-1.4"), false);
+
+            const bufferResult = await aiService.summarizeBuffer(Buffer.from(rawPdfSample, "latin1"), {
+                filename: "print.pdf",
+                mimeType: "application/pdf",
+                category: "Documents",
+                size: 120000
+            });
+            assert.strictEqual(bufferResult.provider, "pdf-metadata");
+            assert.strictEqual(bufferResult.summary.includes("endobj"), false);
+        } finally {
+            if (prevProvider === undefined) delete process.env.AI_PROVIDER;
+            else process.env.AI_PROVIDER = prevProvider;
+            if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+            else process.env.GEMINI_API_KEY = prevGeminiKey;
+        }
+    });
+
+    test("extracts selectable PDF text operators when present in text PDFs", async () => {
+        const prevProvider = process.env.AI_PROVIDER;
+        const prevGeminiKey = process.env.GEMINI_API_KEY;
+        process.env.AI_PROVIDER = "mock";
+        delete process.env.GEMINI_API_KEY;
+
+        try {
+            const pdfWithText = "%PDF-1.4\n1 0 obj\n<<>>\nstream\nBT (CodeBridge architecture overview and zero trust security specification.) Tj ET\nendstream\nendobj";
+            const result = await aiService.summarizeBuffer(Buffer.from(pdfWithText, "latin1"), {
+                filename: "spec.pdf",
+                mimeType: "application/pdf",
+                category: "Documents"
+            });
+            assert.strictEqual(result.provider, "heuristic");
+            assert.ok(result.summary.includes("CodeBridge architecture overview"));
+        } finally {
+            if (prevProvider === undefined) delete process.env.AI_PROVIDER;
+            else process.env.AI_PROVIDER = prevProvider;
+            if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+            else process.env.GEMINI_API_KEY = prevGeminiKey;
+        }
+    });
+
+    test("sends PDF inlineData to Gemini when GEMINI_API_KEY is configured", async () => {
+        const prevProvider = process.env.AI_PROVIDER;
+        const prevGeminiKey = process.env.GEMINI_API_KEY;
+        const prevFetch = global.fetch;
+
+        let capturedParts = null;
+        process.env.AI_PROVIDER = "gemini";
+        process.env.GEMINI_API_KEY = "test-gemini-placeholder";
+        global.fetch = async (url, options) => {
+            const body = JSON.parse(options.body);
+            capturedParts = body.contents[0].parts;
+            return {
+                ok: true,
+                json: async () => ({
+                    candidates: [{
+                        content: {
+                            parts: [{
+                                text: JSON.stringify({
+                                    summary: "This PDF contains a printed web page receipt.",
+                                    keyPoints: ["Printed via Skia PDF", "Contains invoice summary", "1 page document"]
+                                })
+                            }]
+                        }
+                    }]
+                })
+            };
+        };
+
+        try {
+            const pdfBuffer = Buffer.from("%PDF-1.4\n1 0 obj<</Producer(Skia/PDF)>>endobj", "latin1");
+            const result = await aiService.summarizeBuffer(pdfBuffer, {
+                filename: "print.pdf",
+                mimeType: "application/pdf",
+                category: "Documents"
+            });
+            assert.strictEqual(result.provider, "gemini");
+            assert.strictEqual(result.summary, "This PDF contains a printed web page receipt.");
+            assert.strictEqual(capturedParts[1].inlineData.mimeType, "application/pdf");
+            assert.strictEqual(capturedParts[1].inlineData.data, pdfBuffer.toString("base64"));
+        } finally {
+            global.fetch = prevFetch;
+            if (prevProvider === undefined) delete process.env.AI_PROVIDER;
+            else process.env.AI_PROVIDER = prevProvider;
+            if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+            else process.env.GEMINI_API_KEY = prevGeminiKey;
+        }
+    });
 });
 
 describe("7. End-to-End Encryption (AES-256-GCM) Threat Model Simulation", () => {

@@ -49,6 +49,8 @@ function App() {
     const [transfer, setTransfer] = useState(null);
     const [showTransferCode, setShowTransferCode] = useState(true);
     const [qrCode, setQrCode] = useState(null);
+    const [showQrCode, setShowQrCode] = useState(false);
+    const [showShareableLink, setShowShareableLink] = useState(false);
     const [joinUrl, setJoinUrl] = useState("");
     const [timeLeft, setTimeLeft] = useState(0);
 
@@ -237,6 +239,8 @@ function App() {
             setError("");
             setPendingJoinRequest(false);
             setReceiverConnected(false);
+            setShowQrCode(false);
+            setShowShareableLink(false);
 
             let generatedE2E = null;
             if (enableE2EE) {
@@ -514,21 +518,45 @@ function App() {
             setSummarizingId(identifier);
             setError("");
 
+            const fileName = file.name || file.originalName || "";
+            const fileMime = localFileObject?.type || file.type || "";
+            const fileSize = localFileObject?.size || file.size || 0;
+
             const payload = {
                 consentGiven: true,
-                filename: file.name || file.originalName
+                filename: fileName,
+                mimeType: fileMime,
+                size: fileSize
             };
 
             // If a local browser File object is available (e.g. preview before/during upload)
             if (localFileObject && typeof localFileObject.slice === "function") {
                 try {
-                    const slice = localFileObject.slice(0, 16384);
-                    const text = await slice.text();
-                    if (text && !text.includes("\0")) {
-                        payload.textContent = text;
+                    const isPlainTextExt = /\.(txt|csv|json|js|jsx|ts|tsx|py|md|env|yml|yaml|xml|html|log)$/i.test(fileName);
+                    const isPdfOrImage =
+                        fileMime === "application/pdf" ||
+                        /\.pdf$/i.test(fileName) ||
+                        ["image/png", "image/jpeg", "image/webp"].includes(fileMime);
+
+                    if (isPlainTextExt) {
+                        const slice = localFileObject.slice(0, 16384);
+                        const text = await slice.text();
+                        if (text && !text.includes("\0") && !text.trimStart().startsWith("%PDF-")) {
+                            payload.textContent = text;
+                        }
+                    } else if (isPdfOrImage && fileSize <= 1.2 * 1024 * 1024) {
+                        const dataUrl = await new Promise((resolve, reject) => {
+                            const reader = new FileReader();
+                            reader.onload = () => resolve(reader.result);
+                            reader.onerror = () => reject(reader.error);
+                            reader.readAsDataURL(localFileObject);
+                        });
+                        if (typeof dataUrl === "string" && dataUrl.includes(",")) {
+                            payload.fileBase64 = dataUrl.split(",")[1];
+                        }
                     }
                 } catch {
-                    // Ignore local read errors safely
+                    // Ignore local read errors safely; server falls back to metadata summary
                 }
             }
 
@@ -1008,18 +1036,60 @@ function App() {
                                 )}
                             </div>
 
-                            {/* QR Code Section */}
+                            {/* QR Code Section (Masked by default for shoulder-surfing protection) */}
                             {qrCode && (
                                 <div className="qr-container">
-                                    <div className="qr-image-wrapper">
-                                        <img src={qrCode} alt="Transfer QR Code" />
+                                    <div className={`qr-image-wrapper ${showQrCode ? "" : "masked"}`}>
+                                        <img
+                                            src={qrCode}
+                                            alt={showQrCode ? "Transfer QR Code" : "Masked Transfer QR Code"}
+                                            className={showQrCode ? "" : "qr-masked-img"}
+                                        />
+                                        {!showQrCode && (
+                                            <div className="qr-mask-overlay">
+                                                <span className="qr-mask-icon" aria-hidden="true">🔒</span>
+                                                <button
+                                                    type="button"
+                                                    className="qr-reveal-link-btn"
+                                                    onClick={() => setShowQrCode(true)}
+                                                    title="Reveal QR Code"
+                                                    aria-label="Reveal QR Code"
+                                                >
+                                                    👁️ Reveal QR
+                                                </button>
+                                            </div>
+                                        )}
                                     </div>
-                                    <div className="qr-info">
+                                    <div className="qr-info" style={{ flex: 1 }}>
                                         <h4>Scan with Mobile Camera</h4>
                                         <p>
-                                            Opening this QR on another phone or tablet instantly opens CodeBridge
-                                            with your transfer code pre-filled.
+                                            {showQrCode
+                                                ? "QR code is visible. Scan with another phone or tablet to open CodeBridge with your transfer code pre-filled."
+                                                : "QR code is masked to prevent unauthorized scanning during screen sharing. Click \"Reveal QR\" on the QR box when ready to scan."}
                                         </p>
+                                        <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", marginTop: "12px" }}>
+                                            <button
+                                                type="button"
+                                                className="action-pill-btn"
+                                                onClick={() => setShowQrCode(!showQrCode)}
+                                            >
+                                                {showQrCode ? "🙈 Mask QR Code" : "👁️ Reveal QR Code"}
+                                            </button>
+                                            {joinUrl && (
+                                                <button
+                                                    type="button"
+                                                    className="action-pill-btn"
+                                                    onClick={() => setShowShareableLink(!showShareableLink)}
+                                                >
+                                                    {showShareableLink ? "🙈 Hide Link" : "🔗 Reveal Link"}
+                                                </button>
+                                            )}
+                                        </div>
+                                        {showShareableLink && joinUrl && (
+                                            <div className="qr-link-preview">
+                                                {joinUrl}
+                                            </div>
+                                        )}
                                     </div>
                                 </div>
                             )}
@@ -1582,9 +1652,11 @@ function App() {
                                                     ? "🤖 OpenAI GPT-4"
                                                     : activeSummary.provider === "e2ee-metadata"
                                                         ? "🔒 Zero-Knowledge Metadata"
-                                                        : activeSummary.provider === "binary-metadata"
-                                                            ? "📊 Binary Asset Analysis"
-                                                            : "⚡ Smart AI Heuristic"}
+                                                        : activeSummary.provider === "pdf-metadata"
+                                                            ? "📄 PDF Document Analysis"
+                                                            : activeSummary.provider === "binary-metadata"
+                                                                ? "📊 Binary Asset Analysis"
+                                                                : "⚡ Smart AI Heuristic"}
                                         </span>
                                     </div>
                                 </div>
